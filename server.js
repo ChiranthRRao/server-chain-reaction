@@ -39,6 +39,7 @@ const io = new Server(httpServer, {
 // ── Middleware ────────────────────────────────────────────────
 app.use(cors());
 app.use(express.json());
+app.use(express.static('public'));
 
 // ── In-Memory State ───────────────────────────────────────────
 // Stores last MAX_ALERTS alerts. No database needed for hackathon.
@@ -48,6 +49,11 @@ const alertHistory = [];
 // Track connected clients: socketId → { nodeId, connectedAt }
 const connectedClients = new Map();
 
+// ── Location Cache (userId → latest location) ─────────────────
+// Keeps last known position for every user so late-joining phones
+// immediately see all active users on the map.
+const locationCache = new Map();
+
 // ── Utility ───────────────────────────────────────────────────
 function logWithTime(msg) {
   const time = new Date().toISOString().replace('T', ' ').split('.')[0];
@@ -56,8 +62,14 @@ function logWithTime(msg) {
 
 function storeAlert(alert) {
   // Dedup: don't store the same alert ID twice
-  const exists = alertHistory.some(a => a.id === alert.id);
-  if (exists) return false;
+  const existingIdx = alertHistory.findIndex(a => a.id === alert.id);
+  if (existingIdx !== -1) {
+    if (alert.isResolved && !alertHistory[existingIdx].isResolved) {
+      alertHistory[existingIdx].isResolved = true;
+      return true; // Return true so the resolution is broadcasted
+    }
+    return false;
+  }
 
   // Add server receipt metadata
   alert._receivedAt = new Date().toISOString();
@@ -129,6 +141,14 @@ app.post('/api/alert', (req, res) => {
   }
 });
 
+// GET all cached locations (HTTP fallback)
+app.get('/api/locations', (req, res) => {
+  res.json({
+    count: locationCache.size,
+    locations: Array.from(locationCache.values()),
+  });
+});
+
 // ================================================================
 // WEBSOCKET — Real-time phone connections
 // ================================================================
@@ -164,6 +184,24 @@ io.on('connection', (socket) => {
       socket.broadcast.emit('new_alert', alert);
     }
   });
+
+  // ── Phone sends a location update directly via WebSocket ──────
+  socket.on('location_update', (location) => {
+    if (!location || !location.userId) return;
+
+    // Update server-side location cache
+    locationCache.set(location.userId, location);
+
+    // Broadcast to everyone EXCEPT the sender
+    socket.broadcast.emit('location_update', location);
+  });
+
+  // ── Send all cached locations when a new phone connects ───────
+  if (locationCache.size > 0) {
+    const allLocations = Array.from(locationCache.values());
+    socket.emit('location_snapshot', allLocations);
+    logWithTime(`📍 Sent ${allLocations.length} cached location(s) to new client ${nodeId}`);
+  }
 
   // ── Phone disconnects ─────────────────────────────────────────
   socket.on('disconnect', (reason) => {
